@@ -23,6 +23,9 @@ static usm_chunk_kind_t chunk_kind(const uint8_t *signature)
     if (memcmp(signature, "@SFV", 4) == 0) {
         return USM_CHUNK_VIDEO;
     }
+    if (memcmp(signature, "@ALP", 4) == 0) {
+        return USM_CHUNK_ALPHA;
+    }
     if (memcmp(signature, "@SFA", 4) == 0) {
         return USM_CHUNK_AUDIO;
     }

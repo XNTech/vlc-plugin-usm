@@ -54,36 +54,80 @@ static int Open(vlc_object_t *object)
         return VLC_EGENERIC;
     }
 
-    while (!sys->have_video_format) {
+    /* 预扫描：建立所有视频轨道（@SFV 主视频 + @ALP alpha 等），让 VLC 在播放
+     * 开始前就知道有哪些视频轨道可切换。第一帧（主轨道）作为 pending 暂存，
+     * 其余非主轨道的预读帧直接送出，避免丢失起始帧。 */
+    while (true) {
         const uint64_t chunk_offset = vlc_stream_Tell(demux->s);
         usm_chunk_header_t chunk;
         block_t *payload = NULL;
         if (!usm_vlc_read_next_payload(demux, &chunk, &payload)) {
-            usm_vlc_destroy_key_probes(demux);
-            free(sys);
-            return VLC_EGENERIC;
+            break;
         }
 
-        if (chunk.kind == USM_CHUNK_VIDEO &&
-            chunk.payload_type == USM_STREAM_PAYLOAD && payload->i_buffer > 0) {
-            sys->first_payload_offset = chunk_offset;
-            if (!usm_vlc_init_video_es(demux, payload)) {
-                block_Release(payload);
-                usm_vlc_destroy_key_probes(demux);
-                free(sys);
-                return VLC_EGENERIC;
+        if (usm_vlc_chunk_is_video(&chunk) && payload->i_buffer > 0) {
+            if (!sys->have_video_format) {
+                /* 第一条视频 chunk 确定数据区起点。 */
+                sys->first_payload_offset = chunk_offset;
             }
-            sys->pending_payload = payload;
-            payload = NULL;
+
+            usm_video_track_t *track = usm_vlc_find_track(demux, &chunk);
+            if (track == NULL) {
+                track = usm_vlc_add_track(demux, &chunk, payload);
+                if (track == NULL) {
+                    block_Release(payload);
+                    continue;
+                }
+            }
+
+            /* 主轨道的第一帧暂存，作为首个 Demux() 输出。 */
+            if (track->is_primary && sys->pending_payload == NULL) {
+                sys->pending_payload = payload;
+                sys->pending_chunk = chunk;
+                payload = NULL;
+            }
+
+            /* 一旦主轨道已建立且其首帧已暂存，就停止预扫描开始正常解复用。
+             * 此时所有在主轨道首帧之前出现的视频通道都已注册为轨道。 */
+            if (sys->primary_track != NULL && sys->pending_payload != NULL) {
+                if (payload != NULL) {
+                    block_Release(payload);
+                }
+                break;
+            }
         }
         if (payload != NULL) {
             block_Release(payload);
         }
     }
 
+    if (!sys->have_video_format || sys->primary_track == NULL) {
+        usm_vlc_destroy_key_probes(demux);
+        if (sys->pending_payload != NULL) {
+            block_Release(sys->pending_payload);
+        }
+        free(sys);
+        return VLC_EGENERIC;
+    }
+
+    /* 预扫描可能越过了主轨道首帧位置，回退到数据区起点以保证从头解复用。 */
+    if (vlc_stream_Seek(demux->s, sys->first_payload_offset) != VLC_SUCCESS) {
+        usm_vlc_destroy_key_probes(demux);
+        if (sys->pending_payload != NULL) {
+            block_Release(sys->pending_payload);
+        }
+        free(sys);
+        return VLC_EGENERIC;
+    }
+    /* 已回到起点，pending 不再需要（Demux 会从头读）。 */
+    if (sys->pending_payload != NULL) {
+        block_Release(sys->pending_payload);
+        sys->pending_payload = NULL;
+    }
+
     demux->pf_demux = Demux;
     demux->pf_control = Control;
-    return sys->video_es != NULL ? VLC_SUCCESS : VLC_EGENERIC;
+    return VLC_SUCCESS;
 }
 
 static void Close(vlc_object_t *object)
@@ -93,8 +137,10 @@ static void Close(vlc_object_t *object)
     if (sys == NULL) {
         return;
     }
-    if (sys->video_es != NULL) {
-        es_out_Del(demux->out, sys->video_es);
+    for (size_t i = 0; i < sys->track_count; i++) {
+        if (sys->tracks[i].active && sys->tracks[i].es != NULL) {
+            es_out_Del(demux->out, sys->tracks[i].es);
+        }
     }
     if (sys->pending_payload != NULL) {
         block_Release(sys->pending_payload);
@@ -109,7 +155,8 @@ static int Demux(demux_t *demux)
     if (sys->pending_payload != NULL) {
         block_t *payload = sys->pending_payload;
         sys->pending_payload = NULL;
-        const int result = usm_vlc_send_video_frame(demux, payload);
+        const int result = usm_vlc_send_video_frame(demux, &sys->pending_chunk,
+                                                     payload);
         block_Release(payload);
         return result;
     }
@@ -121,9 +168,8 @@ static int Demux(demux_t *demux)
             return VLC_DEMUXER_EOF;
         }
 
-        if (chunk.kind == USM_CHUNK_VIDEO &&
-            chunk.payload_type == USM_STREAM_PAYLOAD && payload->i_buffer > 0) {
-            const int result = usm_vlc_send_video_frame(demux, payload);
+        if (usm_vlc_chunk_is_video(&chunk) && payload->i_buffer > 0) {
+            const int result = usm_vlc_send_video_frame(demux, &chunk, payload);
             block_Release(payload);
             return result;
         }

@@ -15,6 +15,7 @@ typedef enum usm_chunk_kind {
     USM_CHUNK_UNKNOWN = 0,
     USM_CHUNK_CRID,
     USM_CHUNK_VIDEO,
+    USM_CHUNK_ALPHA,
     USM_CHUNK_AUDIO,
 } usm_chunk_kind_t;
 

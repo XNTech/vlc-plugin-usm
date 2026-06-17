@@ -15,8 +15,11 @@ pkg_check_modules(VPX REQUIRED vpx)
 add_library(usm_core STATIC
     src/usm_chunk.c
     src/usm_crypto.c
+    src/usm_h264.c
     src/usm_ivf.c
     src/usm_keys.c
+    src/usm_mpeg.c
+    src/usm_video_common.c
     src/usm_vp9.c
 )
 set_target_properties(usm_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
